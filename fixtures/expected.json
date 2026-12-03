@@ -1,0 +1,50 @@
+[
+  {
+    "id": "line-1",
+    "text": "Hey everyone, thanks for hopping on. Let's lock in the launch plan for MeetNotes today.",
+    "speaker": 0,
+    "startMs": 500,
+    "endMs": 4200,
+    "isFinal": true
+  },
+  {
+    "id": "line-2",
+    "text": "Sounds good. Are we still targeting desktop Chrome and Edge first with Deepgram Nova-3?",
+    "speaker": 1,
+    "startMs": 4600,
+    "endMs": 8800,
+    "isFinal": true
+  },
+  {
+    "id": "line-3",
+    "text": "Yes, Chrome and Edge desktop only. Tab audio plus mic mixed into a single 16 kilohertz mono stream.",
+    "speaker": 0,
+    "startMs": 9200,
+    "endMs": 14100,
+    "isFinal": true
+  },
+  {
+    "id": "line-4",
+    "text": "Great, and what happens if the venue Wi-Fi drops during the demo?",
+    "speaker": 1,
+    "startMs": 14600,
+    "endMs": 17900,
+    "isFinal": true
+  },
+  {
+    "id": "line-5",
+    "text": "We decided to keep mock mode as the default and add a hidden triple-click fallback that loads saved notes instantly.",
+    "speaker": 0,
+    "startMs": 18300,
+    "endMs": 23500,
+    "isFinal": true
+  },
+  {
+    "id": "line-6",
+    "text": "Perfect. I'll wire up the shareable read-only notes page and test it in incognito by Friday.",
+    "speaker": 1,
+    "startMs": 24000,
+    "endMs": 28400,
+    "isFinal": true
+  }
+]

@@ -1,0 +1,14 @@
+{
+  "summary": "The team aligned on the MeetNotes launch scope, confirming desktop Chrome and Edge support with Deepgram Nova-3 streaming over a mixed 16 kHz mono audio stream, plus offline demo fail-safes.",
+  "decisions": [
+    "Target desktop Chrome and Edge first using Deepgram Nova-3 with mic and tab audio mixed to 16 kHz mono.",
+    "Keep mock mode as the default and include a hidden triple-click fallback to load saved notes if venue Wi-Fi drops."
+  ],
+  "action_items": [
+    {
+      "task": "Wire up the shareable read-only notes page and verify it in an incognito window",
+      "owner": "Speaker 1",
+      "due": "Friday"
+    }
+  ]
+}
