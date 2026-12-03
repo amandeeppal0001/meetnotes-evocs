@@ -1,0 +1,12 @@
+{
+  "name": "meetnotes-monorepo",
+  "private": true,
+  "scripts": {
+    "dev": "pnpm --filter @meetnotes/web dev",
+    "build": "pnpm --filter @meetnotes/web build",
+    "start": "pnpm --filter @meetnotes/web start",
+    "lint": "pnpm --filter @meetnotes/web lint",
+    "typecheck": "pnpm --filter @meetnotes/web typecheck",
+    "test": "pnpm --filter @meetnotes/web test"
+  }
+}
