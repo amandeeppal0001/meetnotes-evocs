@@ -61,11 +61,11 @@ export async function POST(request: Request) {
   }
 
   const apiKey = process.env.DEEPGRAM_API_KEY;
-  if (!apiKey) {
+  if (!apiKey || apiKey === "your_deepgram_key_here") {
     return NextResponse.json(
       {
         error: "CONFIG_ERROR",
-        message: "DEEPGRAM_API_KEY is not configured.",
+        message: "DEEPGRAM_API_KEY is not configured in .env.local.",
       },
       { status: 500 }
     );
@@ -82,10 +82,19 @@ export async function POST(request: Request) {
     });
 
     if (!res.ok) {
+      let detail = "";
+      try {
+        const errBody = await res.text();
+        if (errBody) {
+          detail = ` (${errBody.slice(0, 200)})`;
+        }
+      } catch {
+        // Ignore body read error.
+      }
       return NextResponse.json(
         {
           error: "UPSTREAM_ERROR",
-          message: `Deepgram token grant failed with status ${res.status}.`,
+          message: `Deepgram token grant failed with status ${res.status}${detail}`,
         },
         { status: 502 }
       );

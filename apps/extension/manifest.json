@@ -1,0 +1,29 @@
+{
+  "manifest_version": 3,
+  "name": "MeetNotes Speaker Bridge",
+  "version": "0.1.0",
+  "description": "Detects active speaker names from Google Meet and Microsoft Teams Web for MeetNotes.",
+  "permissions": ["tabs"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://meet.google.com/*",
+        "https://teams.microsoft.com/*",
+        "https://teams.live.com/*"
+      ],
+      "js": ["meet-speaker.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "http://localhost:3000/*",
+        "https://*.vercel.app/*"
+      ],
+      "js": ["bridge.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

@@ -1,8 +1,9 @@
 import Link from "next/link";
+import AskClient from "./AskClient";
 
 export default function HomePage() {
   return (
-    <main className="mx-auto flex min-h-screen max-w-3xl flex-col items-center justify-center px-6 text-center">
+    <main className="mx-auto flex min-h-screen max-w-2xl flex-col items-center justify-center px-6 py-12 text-center">
       <h1 className="text-4xl font-bold tracking-tight sm:text-5xl">
         MeetNotes
       </h1>
@@ -18,6 +19,8 @@ export default function HomePage() {
           Start Recording
         </Link>
       </div>
+
+      <AskClient />
     </main>
   );
 }
