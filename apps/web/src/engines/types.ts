@@ -2,6 +2,7 @@ export type Line = {
   id: string;
   text: string;
   speaker: number;
+  speakerName?: string;
   startMs: number;
   endMs: number;
   isFinal: boolean;
@@ -19,8 +20,14 @@ export type EngineStatus =
 
 export type EngineEventHandler = (e: unknown) => void;
 
+export interface EngineStartOptions {
+  language: string;
+  micStream?: MediaStream | null;
+  tabStream?: MediaStream | null;
+}
+
 export interface TranscriptionEngine {
-  start(stream: MediaStream, opts: { language: string }): Promise<void>;
+  start(stream: MediaStream, opts: EngineStartOptions): Promise<void>;
   stop(): Promise<void>;
   on(event: EngineEvent, cb: EngineEventHandler): void;
 }

@@ -7,6 +7,7 @@ import {
   collectSpeakers,
   formatTimestampMs,
   getSpeakerBadgeClass,
+  getSpeakerBadgeClassForLabel,
   getSpeakerLabel,
 } from "@/app/record/transcript-state";
 
@@ -230,9 +231,14 @@ export default function NotesViewClient({ meeting }: NotesViewClientProps) {
                   {formatTimestampMs(line.startMs)}
                 </button>
                 <span
-                  className={`shrink-0 rounded border px-2 py-0.5 text-xs font-medium ${getSpeakerBadgeClass(line.speaker)}`}
+                  className={`shrink-0 rounded border px-2 py-0.5 text-xs font-medium ${getSpeakerBadgeClassForLabel(
+                    line.speakerName?.trim() ||
+                      getSpeakerLabel(line.speaker, speakerNames),
+                    line.speaker
+                  )}`}
                 >
-                  {getSpeakerLabel(line.speaker, speakerNames)}
+                  {line.speakerName?.trim() ||
+                    getSpeakerLabel(line.speaker, speakerNames)}
                 </span>
                 <p className="text-sm leading-relaxed text-slate-100">
                   {line.text}

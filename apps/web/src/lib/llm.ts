@@ -44,7 +44,8 @@ export function formatTranscriptForLlm(
   return transcript
     .map((line) => {
       const custom = speakers[String(line.speaker)]?.trim();
-      const speakerLabel = custom || `Speaker ${line.speaker}`;
+      const speakerLabel =
+        line.speakerName?.trim() || custom || `Speaker ${line.speaker}`;
       return `${speakerLabel}: ${line.text}`;
     })
     .join("\n");

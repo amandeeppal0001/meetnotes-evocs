@@ -4,6 +4,7 @@ export const LineSchema = z.object({
   id: z.string().min(1),
   text: z.string(),
   speaker: z.number().int().min(0),
+  speakerName: z.string().max(80).optional(),
   startMs: z.number().min(0),
   endMs: z.number().min(0),
   isFinal: z.boolean(),

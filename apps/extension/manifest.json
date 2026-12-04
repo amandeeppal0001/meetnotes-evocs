@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "MeetNotes Speaker Bridge",
-  "version": "0.1.0",
-  "description": "Detects active speaker names from Google Meet and Microsoft Teams Web for MeetNotes.",
+  "version": "0.2.0",
+  "description": "Detects active speaker names and captions from Microsoft Teams, Zoom Web, and Google Meet for MeetNotes.",
   "permissions": ["tabs"],
   "background": {
     "service_worker": "background.js"
@@ -12,7 +12,8 @@
       "matches": [
         "https://meet.google.com/*",
         "https://teams.microsoft.com/*",
-        "https://teams.live.com/*"
+        "https://teams.live.com/*",
+        "https://*.zoom.us/*"
       ],
       "js": ["meet-speaker.js"],
       "run_at": "document_idle"

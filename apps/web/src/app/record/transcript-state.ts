@@ -59,6 +59,44 @@ export function getSpeakerBadgeClass(speaker: number): string {
 }
 
 /**
+ * Returns deterministic Tailwind badge classes for a speaker display name.
+ */
+export function getSpeakerBadgeClassForLabel(
+  label: string,
+  fallbackSpeaker = 0
+): string {
+  const trimmed = label.trim();
+  if (!trimmed || /^Speaker \d+$/i.test(trimmed)) {
+    return getSpeakerBadgeClass(fallbackSpeaker);
+  }
+  let hash = 0;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    hash = (hash * 31 + trimmed.charCodeAt(i)) | 0;
+  }
+  return getSpeakerBadgeClass(Math.abs(hash));
+}
+
+/**
+ * Collects unique speaker display names in order of appearance as people speak.
+ */
+export function collectSpokenNames(
+  lines: Line[],
+  overrides: Record<string, string> = {}
+): string[] {
+  const seen = new Set<string>();
+  const names: string[] = [];
+  for (const line of lines) {
+    const name =
+      line.speakerName?.trim() || getSpeakerLabel(line.speaker, overrides);
+    if (!seen.has(name)) {
+      seen.add(name);
+      names.push(name);
+    }
+  }
+  return names;
+}
+
+/**
  * Merges an incoming final line into the finalized transcript list,
  * replacing any existing line with the same id.
  */

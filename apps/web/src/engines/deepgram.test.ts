@@ -61,7 +61,7 @@ describe("groupDeepgramWordsToLines", () => {
 
     expect(lines).toHaveLength(2);
     expect(lines[0]).toEqual({
-      id: "dg-500-0",
+      id: "dg-ch0-500-0",
       text: "Hello team.",
       speaker: 0,
       startMs: 500,
@@ -69,13 +69,49 @@ describe("groupDeepgramWordsToLines", () => {
       isFinal: true,
     });
     expect(lines[1]).toEqual({
-      id: "dg-1500-1",
+      id: "dg-ch0-1500-1",
       text: "Hi there!",
       speaker: 1,
       startMs: 1500,
       endMs: 2200,
       isFinal: true,
     });
+  });
+
+  it("isolates mic (channel 0) from tab remote speakers (channel 1+) in multichannel mode", () => {
+    const stereoUrl = buildDeepgramUrl("en", 2);
+    expect(stereoUrl).toContain("channels=2");
+    expect(stereoUrl).toContain("multichannel=true");
+
+    const micLines = groupDeepgramWordsToLines(
+      {
+        type: "Results",
+        is_final: true,
+        channel_index: [0, 2],
+        channel: {
+          alternatives: [
+            { words: [{ word: "hello", speaker: 0, start: 0.1, end: 0.5 }] },
+          ],
+        },
+      },
+      true
+    );
+    const tabLines = groupDeepgramWordsToLines(
+      {
+        type: "Results",
+        is_final: true,
+        channel_index: [1, 2],
+        channel: {
+          alternatives: [
+            { words: [{ word: "hey", speaker: 0, start: 0.6, end: 0.9 }] },
+          ],
+        },
+      },
+      true
+    );
+
+    expect(micLines[0]?.speaker).toBe(0);
+    expect(tabLines[0]?.speaker).toBe(1);
   });
 
   it("builds Deepgram URL with Nova-3, diarization, and linear16 16kHz mono params", () => {

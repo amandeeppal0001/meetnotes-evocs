@@ -13,19 +13,22 @@ import { DeepgramEngine } from "@/engines/deepgram";
 import { MockEngine } from "@/engines/mock";
 import type { EngineStatus, Line, TranscriptionEngine } from "@/engines/types";
 import {
-  collectSpeakers,
+  collectSpokenNames,
   computeLagMs,
   formatTimestampMs,
-  getSpeakerBadgeClass,
+  getSpeakerBadgeClassForLabel,
   getSpeakerLabel,
   mergeFinalLine,
   type NotesPayload,
 } from "./transcript-state";
 import {
+  appendSpeakerTimeline,
   applyAutoSpeakerName,
-  mapParticipantsToSpeakers,
+  parseBridgePingMessage,
   parseParticipantsBridgeMessage,
   parseSpeakerBridgeMessage,
+  resolveLineSpeakerFromTimeline,
+  type SpeakerTimelineEntry,
 } from "./speaker-bridge";
 
 interface RecordClientProps {
@@ -57,7 +60,11 @@ export default function RecordClient({
   const [lagMs, setLagMs] = useState<number | null>(null);
   const [elapsedMs, setElapsedMs] = useState(0);
   const [speakerNames, setSpeakerNames] = useState<Record<string, string>>({});
+  const [yourName, setYourName] = useState("");
   const [bridgeSpeaker, setBridgeSpeaker] = useState<string | null>(null);
+  const [extensionPlatform, setExtensionPlatform] = useState<string | null>(
+    null
+  );
   const [callParticipants, setCallParticipants] = useState<string[]>([]);
   const [notes, setNotes] = useState<NotesPayload | null>(null);
   const [shareId, setShareId] = useState<string | null>(null);
@@ -74,6 +81,10 @@ export default function RecordClient({
   const manualSpeakersRef = useRef<Set<string>>(new Set());
   const activeSpeakerIdRef = useRef<number | null>(null);
   const lastBridgeEventRef = useRef<{ name: string; ts: number } | null>(null);
+  const timelineRef = useRef<SpeakerTimelineEntry[]>([]);
+  const isRecordingRef = useRef<boolean>(false);
+  const isStereoRef = useRef<boolean>(false);
+  const yourNameRef = useRef<string>("");
   const highlightsRef = useRef<Array<{ ms: number; note?: string }>>([]);
   const languageRef = useRef<string>("en");
   const elapsedMsRef = useRef<number>(0);
@@ -101,26 +112,67 @@ export default function RecordClient({
   }, [elapsedMs]);
 
   useEffect(() => {
+    isRecordingRef.current = isRecording;
+  }, [isRecording]);
+
+  useEffect(() => {
     setTabAudioSupported(isChromiumDesktop());
+    try {
+      const savedName = window.localStorage.getItem("meetnotes_your_name");
+      if (savedName) {
+        setYourName(savedName);
+        yourNameRef.current = savedName;
+      }
+    } catch {
+      // Ignore storage access errors.
+    }
   }, []);
 
-  // Always listen for Chrome extension speaker/participant messages on /record.
   useEffect(() => {
+    yourNameRef.current = yourName;
+  }, [yourName]);
+
+  // Always listen for Chrome extension speaker/participant/ping messages on /record.
+  useEffect(() => {
+    let lastPingSeenAt = 0;
+
     const handleBridgeMessage = (event: MessageEvent) => {
       if (event.origin !== window.location.origin) return;
 
+      const pingMsg = parseBridgePingMessage(event.data);
+      if (pingMsg) {
+        lastPingSeenAt = Date.now();
+        setExtensionPlatform(pingMsg.platform);
+        return;
+      }
+
       const participantsMsg = parseParticipantsBridgeMessage(event.data);
       if (participantsMsg) {
+        lastPingSeenAt = Date.now();
         setCallParticipants(participantsMsg.names);
         return;
       }
 
       const parsed = parseSpeakerBridgeMessage(event.data);
       if (!parsed) return;
+      lastPingSeenAt = Date.now();
       lastBridgeEventRef.current = { name: parsed.name, ts: Date.now() };
       setBridgeSpeaker(parsed.name);
+
+      if (isRecordingRef.current) {
+        const relMs = Math.max(0, parsed.ts - sessionStartRef.current);
+        timelineRef.current = appendSpeakerTimeline(
+          timelineRef.current,
+          relMs,
+          parsed.name
+        );
+      }
+
       if (activeSpeakerIdRef.current !== null) {
         const speakerId = activeSpeakerIdRef.current;
+        if (isStereoRef.current && speakerId === 0) {
+          return;
+        }
         setSpeakerNames((prev) =>
           applyAutoSpeakerName(
             prev,
@@ -132,8 +184,15 @@ export default function RecordClient({
       }
     };
 
+    const staleTimer = setInterval(() => {
+      if (lastPingSeenAt > 0 && Date.now() - lastPingSeenAt > 8_000) {
+        setExtensionPlatform(null);
+      }
+    }, 3_000);
+
     window.addEventListener("message", handleBridgeMessage);
     return () => {
+      clearInterval(staleTimer);
       window.removeEventListener("message", handleBridgeMessage);
     };
   }, []);
@@ -293,6 +352,7 @@ export default function RecordClient({
     manualSpeakersRef.current.clear();
     activeSpeakerIdRef.current = null;
     lastBridgeEventRef.current = null;
+    timelineRef.current = [];
     setHighlights([]);
     setLines([]);
     setPartialLine(null);
@@ -321,11 +381,28 @@ export default function RecordClient({
       setStatus("error");
     });
 
+    const applySpeakerAttribution = (rawLine: Line): Line => {
+      if (isStereoRef.current && rawLine.speaker === 0) {
+        const localName = yourNameRef.current.trim() || "You";
+        return { ...rawLine, speakerName: localName };
+      }
+      const timelineName = resolveLineSpeakerFromTimeline(
+        rawLine.startMs,
+        rawLine.endMs,
+        timelineRef.current
+      );
+      return timelineName ? { ...rawLine, speakerName: timelineName } : rawLine;
+    };
+
     engine.on("partial", (payload) => {
-      const line = payload as Line;
+      const line = applySpeakerAttribution(payload as Line);
       activeSpeakerIdRef.current = line.speaker;
       const recentBridge = lastBridgeEventRef.current;
-      if (recentBridge && Date.now() - recentBridge.ts < 3_000) {
+      if (
+        recentBridge &&
+        Date.now() - recentBridge.ts < 3_000 &&
+        !(isStereoRef.current && line.speaker === 0)
+      ) {
         setSpeakerNames((prev) =>
           applyAutoSpeakerName(
             prev,
@@ -342,10 +419,14 @@ export default function RecordClient({
     });
 
     engine.on("final", (payload) => {
-      const line = payload as Line;
+      const line = applySpeakerAttribution(payload as Line);
       activeSpeakerIdRef.current = line.speaker;
       const recentBridge = lastBridgeEventRef.current;
-      if (recentBridge && Date.now() - recentBridge.ts < 3_000) {
+      if (
+        recentBridge &&
+        Date.now() - recentBridge.ts < 3_000 &&
+        !(isStereoRef.current && line.speaker === 0)
+      ) {
         setSpeakerNames((prev) =>
           applyAutoSpeakerName(
             prev,
@@ -364,13 +445,15 @@ export default function RecordClient({
 
     try {
       let streamForEngine = {} as MediaStream;
+      let micStream: MediaStream | null = null;
+      let tabStream: MediaStream | null = null;
 
       if (sttProvider === "deepgram") {
         const capturedStreams: MediaStream[] = [];
         const tracks: MediaStreamTrack[] = [];
 
         if (micEnabled) {
-          const micStream = await captureMic();
+          micStream = await captureMic();
           capturedStreams.push(micStream);
           tracks.push(...micStream.getAudioTracks());
         }
@@ -380,6 +463,8 @@ export default function RecordClient({
           capturedStreams.push(tabResult.stream);
           if (!tabResult.hasAudio && tabResult.warning) {
             setErrorMessage(tabResult.warning);
+          } else {
+            tabStream = tabResult.stream;
           }
           tracks.push(...tabResult.stream.getAudioTracks());
         }
@@ -391,9 +476,20 @@ export default function RecordClient({
           );
         }
         streamForEngine = new MediaStream(tracks);
+        isStereoRef.current = Boolean(
+          micStream?.getAudioTracks().length &&
+            tabStream?.getAudioTracks().length
+        );
+        if (isStereoRef.current && yourNameRef.current.trim()) {
+          const localName = yourNameRef.current.trim();
+          manualSpeakersRef.current.add("0");
+          setSpeakerNames((prev) => ({ ...prev, "0": localName }));
+        }
+      } else {
+        isStereoRef.current = false;
       }
 
-      await engine.start(streamForEngine, { language });
+      await engine.start(streamForEngine, { language, micStream, tabStream });
     } catch (err) {
       for (const stream of streamsRef.current) {
         stopMediaStream(stream);
@@ -418,20 +514,7 @@ export default function RecordClient({
     setLagMs(180);
   };
 
-  const speakers = useMemo(() => collectSpeakers(lines), [lines]);
-
-  // Auto-assign detected call participant names to unmapped speaker IDs.
-  useEffect(() => {
-    if (callParticipants.length === 0 || speakers.length === 0) return;
-    setSpeakerNames((prev) =>
-      mapParticipantsToSpeakers(
-        prev,
-        manualSpeakersRef.current,
-        speakers,
-        callParticipants
-      )
-    );
-  }, [callParticipants, speakers]);
+  const spokenNames = useMemo(() => collectSpokenNames(lines), [lines]);
 
   return (
     <div className="mx-auto flex min-h-screen max-w-5xl flex-col gap-6 px-4 py-6 sm:px-6">
@@ -448,6 +531,17 @@ export default function RecordClient({
           </button>
           <span className="rounded-full border border-slate-700 bg-slate-900 px-2.5 py-0.5 text-xs font-medium text-slate-300">
             {sttProvider === "mock" ? "Mock Mode" : "Deepgram Live"}
+          </span>
+          <span
+            className={`rounded-full border px-2.5 py-0.5 text-xs font-medium ${
+              extensionPlatform
+                ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                : "border-slate-800 bg-slate-900 text-slate-500"
+            }`}
+          >
+            {extensionPlatform
+              ? `Extension: ${extensionPlatform}`
+              : "Extension: off"}
           </span>
           <Link
             href="/"
@@ -583,6 +677,25 @@ export default function RecordClient({
             <option value="hi">Hindi (hi)</option>
             <option value="ja">Japanese (ja)</option>
           </select>
+
+          <input
+            id="your-name"
+            name="yourName"
+            type="text"
+            disabled={isRecording}
+            value={yourName}
+            onChange={(e) => {
+              const val = e.target.value;
+              setYourName(val);
+              try {
+                window.localStorage.setItem("meetnotes_your_name", val);
+              } catch {
+                // Ignore storage errors.
+              }
+            }}
+            placeholder="Your name (Mic)"
+            className="w-40 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 disabled:cursor-not-allowed disabled:opacity-60"
+          />
         </div>
 
         <div className="flex items-center gap-3">
@@ -615,15 +728,23 @@ export default function RecordClient({
         </div>
       </section>
 
-      {/* Speaker Rename Bar */}
-      {(speakers.length > 0 || bridgeSpeaker || callParticipants.length > 0) && (
-        <section className="flex flex-wrap items-center gap-3 rounded-xl border border-slate-800 bg-slate-900/40 p-3">
+      {/* Spoken Participants Bar (grows dynamically as participants speak) */}
+      {(spokenNames.length > 0 || bridgeSpeaker || callParticipants.length > 0) && (
+        <section className="flex flex-wrap items-center gap-2.5 rounded-xl border border-slate-800 bg-slate-900/40 p-3">
           <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-            Speakers
+            Speakers ({spokenNames.length})
           </span>
+          {spokenNames.map((name) => (
+            <span
+              key={name}
+              className={`rounded-md border px-2.5 py-0.5 text-xs font-medium ${getSpeakerBadgeClassForLabel(name)}`}
+            >
+              {name}
+            </span>
+          ))}
           {bridgeSpeaker && (
             <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-xs text-emerald-300">
-              Active in call: {bridgeSpeaker}
+              Active: {bridgeSpeaker}
             </span>
           )}
           {callParticipants.length > 0 && (
@@ -631,33 +752,6 @@ export default function RecordClient({
               In call: {callParticipants.join(", ")}
             </span>
           )}
-          {speakers.map((speakerId) => (
-            <label
-              key={speakerId}
-              className="flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1 text-xs"
-            >
-              <span
-                className={`rounded border px-1.5 py-0.5 font-medium ${getSpeakerBadgeClass(speakerId)}`}
-              >
-                #{speakerId}
-              </span>
-              <input
-                id={`speaker-name-${speakerId}`}
-                name={`speakerName-${speakerId}`}
-                type="text"
-                value={speakerNames[String(speakerId)] ?? ""}
-                placeholder={`Speaker ${speakerId}`}
-                onChange={(e) => {
-                  manualSpeakersRef.current.add(String(speakerId));
-                  setSpeakerNames((prev) => ({
-                    ...prev,
-                    [String(speakerId)]: e.target.value,
-                  }));
-                }}
-                className="w-28 bg-transparent text-slate-100 placeholder:text-slate-500 focus:outline-none"
-              />
-            </label>
-          ))}
         </section>
       )}
 
@@ -680,40 +774,50 @@ export default function RecordClient({
           </p>
         ) : (
           <ul className="space-y-3">
-            {lines.map((line) => (
-              <li
-                key={line.id}
-                className="flex items-start gap-3 rounded-lg border border-slate-800/80 bg-slate-950/70 p-3"
-              >
-                <span className="mt-0.5 shrink-0 font-mono text-xs text-slate-500">
-                  {formatTimestampMs(line.startMs)}
-                </span>
-                <span
-                  className={`shrink-0 rounded border px-2 py-0.5 text-xs font-medium ${getSpeakerBadgeClass(line.speaker)}`}
+            {lines.map((line) => {
+              const displayName =
+                line.speakerName?.trim() ||
+                getSpeakerLabel(line.speaker, speakerNames);
+              return (
+                <li
+                  key={line.id}
+                  className="flex items-start gap-3 rounded-lg border border-slate-800/80 bg-slate-950/70 p-3"
                 >
-                  {getSpeakerLabel(line.speaker, speakerNames)}
-                </span>
-                <p className="text-sm leading-relaxed text-slate-100">
-                  {line.text}
-                </p>
-              </li>
-            ))}
+                  <span className="mt-0.5 shrink-0 font-mono text-xs text-slate-500">
+                    {formatTimestampMs(line.startMs)}
+                  </span>
+                  <span
+                    className={`shrink-0 rounded border px-2 py-0.5 text-xs font-medium ${getSpeakerBadgeClassForLabel(displayName, line.speaker)}`}
+                  >
+                    {displayName}
+                  </span>
+                  <p className="text-sm leading-relaxed text-slate-100">
+                    {line.text}
+                  </p>
+                </li>
+              );
+            })}
 
-            {partialLine && (
-              <li className="flex items-start gap-3 rounded-lg border border-dashed border-slate-700 bg-slate-950/40 p-3 opacity-75">
-                <span className="mt-0.5 shrink-0 font-mono text-xs text-slate-500">
-                  {formatTimestampMs(partialLine.startMs)}
-                </span>
-                <span
-                  className={`shrink-0 rounded border px-2 py-0.5 text-xs font-medium ${getSpeakerBadgeClass(partialLine.speaker)}`}
-                >
-                  {getSpeakerLabel(partialLine.speaker, speakerNames)}
-                </span>
-                <p className="text-sm italic leading-relaxed text-slate-400">
-                  {partialLine.text}
-                </p>
-              </li>
-            )}
+            {partialLine && (() => {
+              const partialName =
+                partialLine.speakerName?.trim() ||
+                getSpeakerLabel(partialLine.speaker, speakerNames);
+              return (
+                <li className="flex items-start gap-3 rounded-lg border border-dashed border-slate-700 bg-slate-950/40 p-3 opacity-75">
+                  <span className="mt-0.5 shrink-0 font-mono text-xs text-slate-500">
+                    {formatTimestampMs(partialLine.startMs)}
+                  </span>
+                  <span
+                    className={`shrink-0 rounded border px-2 py-0.5 text-xs font-medium ${getSpeakerBadgeClassForLabel(partialName, partialLine.speaker)}`}
+                  >
+                    {partialName}
+                  </span>
+                  <p className="text-sm italic leading-relaxed text-slate-400">
+                    {partialLine.text}
+                  </p>
+                </li>
+              );
+            })()}
           </ul>
         )}
         <div ref={transcriptEndRef} />

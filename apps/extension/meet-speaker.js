@@ -2,6 +2,8 @@
   let lastSentName = "";
   let lastSentAt = 0;
   let lastParticipantsAt = 0;
+  let lastPingAt = 0;
+  let timerId = null;
 
   const IGNORED_TEXT = new Set([
     "mic",
@@ -41,12 +43,13 @@
     if (!raw) return "";
     const cleaned = raw
       .replace(/\s*\(You\)\s*$/i, "")
+      .replace(/\s*\(Host\)\s*$/i, "")
+      .replace(/\s*\(Guest\)\s*$/i, "")
       .replace(/,\s*presenting.*$/i, "")
       .trim();
     if (!cleaned || IGNORED_TEXT.has(cleaned.toLowerCase())) {
       return "";
     }
-    // Ignore snake_case material icon names
     if (/^[a-z0-9]+(_[a-z0-9]+)+$/.test(cleaned)) {
       return "";
     }
@@ -56,16 +59,20 @@
   function extractTileName(tile) {
     if (!tile) return "";
 
-    const selfName = tile.querySelector("[data-self-name]");
-    if (selfName) {
+    const explicit =
+      tile.querySelector("[data-self-name]") ||
+      tile.querySelector('[data-tid="participant-name"]') ||
+      tile.querySelector('[data-tid="roster-participant-name"]') ||
+      tile.querySelector('[data-tid="display-name"]') ||
+      tile.querySelector(".video-avatar__avatar-name, .video-item-name");
+
+    if (explicit) {
       const attr = cleanName(
-        selfName.getAttribute("data-self-name") || selfName.textContent || ""
+        explicit.getAttribute("data-self-name") || explicit.textContent || ""
       );
       if (attr) return attr;
     }
 
-    // Google Meet renders the participant's display name at the bottom of the tile,
-    // so scan leaf spans from bottom to top and skip buttons/tooltips/icons.
     const spans = Array.from(
       tile.querySelectorAll("span[dir='auto'], div[dir='auto'], span")
     ).reverse();
@@ -91,6 +98,98 @@
     return cleanName(tile.getAttribute("aria-label") || "");
   }
 
+  // --- Microsoft Teams Web ---
+  function detectTeamsCaptionSpeaker() {
+    const authors = document.querySelectorAll(
+      '[data-tid="author-name"], [data-tid="closed-caption-author"]'
+    );
+    const lastAuthor = authors[authors.length - 1];
+    return cleanName(lastAuthor?.textContent || "");
+  }
+
+  function getTeamsParticipants() {
+    const tiles = document.querySelectorAll(
+      '[data-tid="calling-participant-stream"], [data-tid="video-tile"], [data-tid="participant-item"], [data-cid="roster-participant"]'
+    );
+    const names = [];
+    const seen = new Set();
+    for (const tile of tiles) {
+      const name = extractTileName(tile);
+      if (name && !seen.has(name)) {
+        seen.add(name);
+        names.push(name);
+      }
+    }
+    return names;
+  }
+
+  function detectTeamsSpeaker() {
+    const captionName = detectTeamsCaptionSpeaker();
+    if (captionName) return { name: captionName, source: "caption" };
+
+    const speakingEl =
+      document.querySelector('[data-is-speaking="true"]') ||
+      document.querySelector(
+        '[data-tid="voice-level-indicator"][aria-hidden="false"]'
+      ) ||
+      document.querySelector(
+        '[data-tid="calling-participant-stream"][class*="speaking" i], [data-tid="video-tile"][class*="speaking" i]'
+      );
+
+    if (!speakingEl) return null;
+
+    const tile =
+      speakingEl.closest('[data-tid="calling-participant-stream"]') ||
+      speakingEl.closest('[data-tid="video-tile"]') ||
+      speakingEl.closest('[data-tid="participant-item"]') ||
+      speakingEl.closest('[data-cid="roster-participant"]') ||
+      speakingEl;
+
+    const name = extractTileName(tile);
+    return name ? { name, source: "active_tile" } : null;
+  }
+
+  // --- Zoom Web ---
+  function detectZoomCaptionSpeaker() {
+    const authors = document.querySelectorAll(
+      ".live-transcription-subtitle__speaker, .closed-caption-speaker, [class*='caption'] [class*='speaker' i]"
+    );
+    const last = authors[authors.length - 1];
+    return cleanName(last?.textContent || "");
+  }
+
+  function getZoomParticipants() {
+    const tiles = document.querySelectorAll(
+      ".video-avatar__avatar, .gallery-video-container__video-frame, .speaker-active-container__video-frame, [class*='video-item']"
+    );
+    const names = [];
+    const seen = new Set();
+    for (const tile of tiles) {
+      const name = extractTileName(tile);
+      if (name && !seen.has(name)) {
+        seen.add(name);
+        names.push(name);
+      }
+    }
+    return names;
+  }
+
+  function detectZoomSpeaker() {
+    const captionName = detectZoomCaptionSpeaker();
+    if (captionName) return { name: captionName, source: "caption" };
+
+    const activeTile =
+      document.querySelector(".video-avatar__avatar--speaking") ||
+      document.querySelector(".gallery-video-container__video-frame--active") ||
+      document.querySelector('[class*="active-speaker" i]') ||
+      document.querySelector(".speaker-active-container__video-frame");
+
+    if (!activeTile) return null;
+    const name = extractTileName(activeTile);
+    return name ? { name, source: "active_tile" } : null;
+  }
+
+  // --- Google Meet ---
   function getMeetTiles() {
     const primary = document.querySelectorAll("[data-participant-id]");
     if (primary.length > 0) return primary;
@@ -111,6 +210,17 @@
     return names;
   }
 
+  function detectMeetCaptionSpeaker() {
+    const regions = document.querySelectorAll('div[role="region"][aria-label*="Captions" i], .a4cQT');
+    for (const region of regions) {
+      const speakers = region.querySelectorAll("img[alt], .zs7s8d, .KcIKyf");
+      const last = speakers[speakers.length - 1];
+      const text = cleanName(last?.getAttribute("alt") || last?.textContent || "");
+      if (text) return text;
+    }
+    return "";
+  }
+
   function isMeetTileSpeaking(tile) {
     if (
       tile.getAttribute("data-is-speaking") === "true" ||
@@ -120,8 +230,7 @@
       return true;
     }
 
-    const speakingAria = tile.querySelector('[aria-label*="speaking" i]');
-    if (speakingAria) return true;
+    if (tile.querySelector('[aria-label*="speaking" i]')) return true;
 
     const bars = tile.querySelectorAll(
       "div[style*='scaleY'], div[style*='height']"
@@ -132,59 +241,36 @@
         return true;
       }
     }
-
     return false;
   }
 
   function detectGoogleMeetSpeaker() {
+    const captionName = detectMeetCaptionSpeaker();
+    if (captionName) return { name: captionName, source: "caption" };
+
     const tiles = getMeetTiles();
     for (const tile of tiles) {
       if (isMeetTileSpeaking(tile)) {
         const name = extractTileName(tile);
-        if (name) return name;
+        if (name) return { name, source: "active_tile" };
       }
     }
-    return "";
+    return null;
   }
 
-  function detectTeamsSpeaker() {
-    const speakingEl =
-      document.querySelector('[data-is-speaking="true"]') ||
-      document.querySelector(
-        '[data-tid="voice-level-indicator"][aria-hidden="false"]'
-      );
-
-    if (!speakingEl) return "";
-
-    const tile =
-      speakingEl.closest('[data-tid="participant-item"]') ||
-      speakingEl.closest('[data-cid="roster-participant"]') ||
-      speakingEl.parentElement;
-
-    const nameEl =
-      tile?.querySelector('[data-tid="participant-name"]') ||
-      tile?.querySelector("span[dir='auto']");
-
-    return cleanName(
-      nameEl?.textContent || tile?.getAttribute("aria-label") || ""
-    );
-  }
-
-  function detectActiveSpeaker() {
+  function detectPlatform() {
     const host = window.location.hostname;
+    if (host.includes("teams.microsoft.com") || host.includes("teams.live.com")) {
+      return "teams";
+    }
+    if (host.includes("zoom.us")) {
+      return "zoom";
+    }
     if (host.includes("meet.google.com")) {
-      return detectGoogleMeetSpeaker();
+      return "meet";
     }
-    if (
-      host.includes("teams.microsoft.com") ||
-      host.includes("teams.live.com")
-    ) {
-      return detectTeamsSpeaker();
-    }
-    return "";
+    return "unknown";
   }
-
-  let timerId = null;
 
   function safeSendMessage(payload) {
     try {
@@ -194,17 +280,33 @@
       }
       chrome.runtime.sendMessage(payload).catch(() => {});
     } catch {
-      // Extension was reloaded; stop polling in this stale content script.
       if (timerId !== null) clearInterval(timerId);
     }
   }
 
   timerId = setInterval(() => {
     const now = Date.now();
-    const host = window.location.hostname;
+    const platform = detectPlatform();
 
-    if (host.includes("meet.google.com") && now - lastParticipantsAt >= 3000) {
-      const participants = getGoogleMeetParticipants();
+    if (platform !== "unknown" && now - lastPingAt >= 2000) {
+      lastPingAt = now;
+      safeSendMessage({
+        type: "MEETNOTES_PING",
+        platform,
+        ts: now,
+      });
+    }
+
+    if (now - lastParticipantsAt >= 3000) {
+      const participants =
+        platform === "teams"
+          ? getTeamsParticipants()
+          : platform === "zoom"
+            ? getZoomParticipants()
+            : platform === "meet"
+              ? getGoogleMeetParticipants()
+              : [];
+
       if (participants.length > 0) {
         lastParticipantsAt = now;
         safeSendMessage({
@@ -215,17 +317,26 @@
       }
     }
 
-    const name = detectActiveSpeaker();
-    if (!name) return;
+    const detected =
+      platform === "teams"
+        ? detectTeamsSpeaker()
+        : platform === "zoom"
+          ? detectZoomSpeaker()
+          : platform === "meet"
+            ? detectGoogleMeetSpeaker()
+            : null;
 
-    if (name !== lastSentName || now - lastSentAt > 2000) {
-      lastSentName = name;
+    if (!detected?.name) return;
+
+    if (detected.name !== lastSentName || now - lastSentAt > 1000) {
+      lastSentName = detected.name;
       lastSentAt = now;
       safeSendMessage({
         type: "MEETNOTES_SPEAKER",
-        name,
+        name: detected.name,
+        source: detected.source,
         ts: now,
       });
     }
-  }, 500);
+  }, 250);
 })();

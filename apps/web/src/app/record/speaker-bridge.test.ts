@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
+  appendSpeakerTimeline,
   applyAutoSpeakerName,
   mapParticipantsToSpeakers,
   parseSpeakerBridgeMessage,
+  resolveLineSpeakerFromTimeline,
 } from "./speaker-bridge";
 
 describe("speaker-bridge", () => {
@@ -50,5 +52,19 @@ describe("speaker-bridge", () => {
       ["Amandeep Pal", "Neeraj Jha"]
     );
     expect(mapped).toEqual({ "0": "Amandeep Pal", "1": "Neeraj Jha" });
+  });
+
+  it("attributes transcript lines accurately across 5+ speakers via timestamped timeline", () => {
+    let timeline = appendSpeakerTimeline([], 0, "Alice");
+    timeline = appendSpeakerTimeline(timeline, 3_000, "Bob");
+    timeline = appendSpeakerTimeline(timeline, 6_000, "Charlie");
+    timeline = appendSpeakerTimeline(timeline, 9_000, "Diana");
+    timeline = appendSpeakerTimeline(timeline, 12_000, "Neeraj");
+
+    expect(resolveLineSpeakerFromTimeline(200, 1_200, timeline)).toBe("Alice");
+    expect(resolveLineSpeakerFromTimeline(3_100, 4_400, timeline)).toBe("Bob");
+    expect(resolveLineSpeakerFromTimeline(6_200, 7_100, timeline)).toBe("Charlie");
+    expect(resolveLineSpeakerFromTimeline(9_050, 10_200, timeline)).toBe("Diana");
+    expect(resolveLineSpeakerFromTimeline(12_100, 13_000, timeline)).toBe("Neeraj");
   });
 });

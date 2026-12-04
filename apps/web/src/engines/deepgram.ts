@@ -1,9 +1,14 @@
 import { z } from "zod";
-import { createAudioMix, type MixedAudioGraph } from "@/audio/mixer";
+import {
+  createAudioMix,
+  createStereoAudioMix,
+  type MixedAudioGraph,
+} from "@/audio/mixer";
 import { attachPcmWorklet } from "@/audio/worklet";
 import type {
   EngineEvent,
   EngineEventHandler,
+  EngineStartOptions,
   EngineStatus,
   Line,
   TranscriptionEngine,
@@ -26,6 +31,7 @@ export interface DeepgramResultsMessage {
   is_final?: boolean;
   start?: number;
   duration?: number;
+  channel_index?: number[];
   channel?: {
     alternatives?: Array<{
       transcript?: string;
@@ -49,7 +55,8 @@ export interface DeepgramEngineDeps {
   createWebSocket?: (url: string, protocols: string[]) => WebSocketLike;
   attachAudio?: (
     stream: MediaStream,
-    onChunk: (pcm: ArrayBuffer) => void
+    onChunk: (pcm: ArrayBuffer) => void,
+    opts?: { micStream?: MediaStream | null; tabStream?: MediaStream | null }
   ) => Promise<() => Promise<void>>;
   reconnectBaseMs?: number;
   maxReconnectAttempts?: number;
@@ -60,15 +67,19 @@ const MAX_BUFFERED_CHUNKS = 150; // ~15s at 100ms/chunk
 const KEEPALIVE_INTERVAL_MS = 5_000;
 
 /**
- * Builds the Deepgram Nova-3 streaming WebSocket URL with diarization enabled.
+ * Builds the Deepgram Nova-3 streaming WebSocket URL with diarization
+ * (and multichannel=true when stereo channels === 2).
  */
-export function buildDeepgramUrl(language: string): string {
+export function buildDeepgramUrl(
+  language: string,
+  channels: 1 | 2 = 1
+): string {
   const params = new URLSearchParams({
     model: "nova-3",
     language: language || "en",
     encoding: "linear16",
     sample_rate: "16000",
-    channels: "1",
+    channels: String(channels),
     diarize: "true",
     interim_results: "true",
     smart_format: "true",
@@ -76,18 +87,30 @@ export function buildDeepgramUrl(language: string): string {
     endpointing: "300",
     utterance_end_ms: "1000",
   });
+  if (channels === 2) {
+    params.set("multichannel", "true");
+  }
   return `wss://api.deepgram.com/v1/listen?${params.toString()}`;
 }
 
 /**
  * Groups consecutive Deepgram words by speaker ID into Line objects.
- * Starts a new Line whenever the speaker changes within a message.
+ * In stereo multichannel mode:
+ *   - Channel 0 (Mic) -> speaker 0 (always local user)
+ *   - Channel 1 (Tab) -> speaker 1 + word.speaker (remote speakers, never colliding with 0)
  */
 export function groupDeepgramWordsToLines(
-  msg: DeepgramResultsMessage
+  msg: DeepgramResultsMessage,
+  isMultichannel = false
 ): Line[] {
   const alt = msg.channel?.alternatives?.[0];
   if (!alt) return [];
+
+  const channelIdx = msg.channel_index?.[0] ?? 0;
+  const mapSpeaker = (rawSpeaker: number): number => {
+    if (!isMultichannel) return rawSpeaker;
+    return channelIdx === 0 ? 0 : 1 + rawSpeaker;
+  };
 
   const isFinal = Boolean(msg.is_final);
   const words = alt.words ?? [];
@@ -100,11 +123,12 @@ export function groupDeepgramWordsToLines(
       startMs,
       Math.round(((msg.start ?? 0) + (msg.duration ?? 0)) * 1000)
     );
+    const speaker = mapSpeaker(0);
     return [
       {
-        id: `dg-${startMs}-0`,
+        id: `dg-ch${channelIdx}-${startMs}-${speaker}`,
         text,
-        speaker: 0,
+        speaker,
         startMs,
         endMs,
         isFinal,
@@ -113,7 +137,7 @@ export function groupDeepgramWordsToLines(
   }
 
   const lines: Line[] = [];
-  let currentSpeaker = words[0]?.speaker ?? 0;
+  let currentSpeaker = mapSpeaker(words[0]?.speaker ?? 0);
   let currentWords: string[] = [];
   let segmentStartMs = Math.max(0, Math.round((words[0]?.start ?? 0) * 1000));
   let segmentEndMs = Math.max(
@@ -122,7 +146,7 @@ export function groupDeepgramWordsToLines(
   );
 
   for (const word of words) {
-    const speaker = word.speaker ?? 0;
+    const speaker = mapSpeaker(word.speaker ?? 0);
     const token = (word.punctuated_word ?? word.word).trim();
     if (!token) continue;
 
@@ -131,7 +155,7 @@ export function groupDeepgramWordsToLines(
 
     if (speaker !== currentSpeaker && currentWords.length > 0) {
       lines.push({
-        id: `dg-${segmentStartMs}-${currentSpeaker}`,
+        id: `dg-ch${channelIdx}-${segmentStartMs}-${currentSpeaker}`,
         text: currentWords.join(" "),
         speaker: currentSpeaker,
         startMs: segmentStartMs,
@@ -153,7 +177,7 @@ export function groupDeepgramWordsToLines(
 
   if (currentWords.length > 0) {
     lines.push({
-      id: `dg-${segmentStartMs}-${currentSpeaker}`,
+      id: `dg-ch${channelIdx}-${segmentStartMs}-${currentSpeaker}`,
       text: currentWords.join(" "),
       speaker: currentSpeaker,
       startMs: segmentStartMs,
@@ -181,13 +205,22 @@ async function defaultFetchToken(): Promise<string> {
 
 async function defaultAttachAudio(
   stream: MediaStream,
-  onChunk: (pcm: ArrayBuffer) => void
+  onChunk: (pcm: ArrayBuffer) => void,
+  opts?: { micStream?: MediaStream | null; tabStream?: MediaStream | null }
 ): Promise<() => Promise<void>> {
-  const mix: MixedAudioGraph = await createAudioMix([stream]);
+  const hasStereo =
+    Boolean(opts?.micStream?.getAudioTracks().length) &&
+    Boolean(opts?.tabStream?.getAudioTracks().length);
+
+  const mix: MixedAudioGraph = hasStereo
+    ? await createStereoAudioMix(opts?.micStream, opts?.tabStream)
+    : await createAudioMix([stream]);
+
   const detachWorklet = await attachPcmWorklet(
     mix.audioContext,
     mix.mixNode,
-    onChunk
+    onChunk,
+    mix.channels
   );
   return async () => {
     detachWorklet();
@@ -208,7 +241,8 @@ export class DeepgramEngine implements TranscriptionEngine {
   ) => WebSocketLike;
   private readonly attachAudio: (
     stream: MediaStream,
-    onChunk: (pcm: ArrayBuffer) => void
+    onChunk: (pcm: ArrayBuffer) => void,
+    opts?: { micStream?: MediaStream | null; tabStream?: MediaStream | null }
   ) => Promise<() => Promise<void>>;
   private readonly reconnectBaseMs: number;
   private readonly maxReconnectAttempts: number;
@@ -223,6 +257,7 @@ export class DeepgramEngine implements TranscriptionEngine {
   private reconnecting = false;
   private reconnectAttempt = 0;
   private language = "en";
+  private channels: 1 | 2 = 1;
 
   constructor(deps: DeepgramEngineDeps = {}) {
     this.fetchToken = deps.fetchToken ?? defaultFetchToken;
@@ -245,9 +280,13 @@ export class DeepgramEngine implements TranscriptionEngine {
 
   async start(
     stream: MediaStream,
-    opts: { language: string }
+    opts: EngineStartOptions
   ): Promise<void> {
     this.language = opts.language || "en";
+    const hasStereo =
+      Boolean(opts.micStream?.getAudioTracks().length) &&
+      Boolean(opts.tabStream?.getAudioTracks().length);
+    this.channels = hasStereo ? 2 : 1;
     this.running = true;
     this.reconnecting = false;
     this.reconnectAttempt = 0;
@@ -257,10 +296,18 @@ export class DeepgramEngine implements TranscriptionEngine {
 
     await this.openSocket(false);
 
-    if (typeof stream?.getAudioTracks === "function" && stream.getAudioTracks().length > 0) {
-      this.detachAudio = await this.attachAudio(stream, (pcm) => {
-        this.handleAudioChunk(pcm);
-      });
+    if (
+      hasStereo ||
+      (typeof stream?.getAudioTracks === "function" &&
+        stream.getAudioTracks().length > 0)
+    ) {
+      this.detachAudio = await this.attachAudio(
+        stream,
+        (pcm) => {
+          this.handleAudioChunk(pcm);
+        },
+        { micStream: opts.micStream, tabStream: opts.tabStream }
+      );
     }
 
     this.keepAliveTimer = setInterval(() => {
@@ -325,7 +372,7 @@ export class DeepgramEngine implements TranscriptionEngine {
 
   private async openSocket(resendBuffered: boolean): Promise<void> {
     const token = await this.fetchToken();
-    const url = buildDeepgramUrl(this.language);
+    const url = buildDeepgramUrl(this.language, this.channels);
 
     await new Promise<void>((resolve, reject) => {
       const socket = this.createWebSocket(url, ["bearer", token]);
@@ -364,7 +411,7 @@ export class DeepgramEngine implements TranscriptionEngine {
         try {
           const msg = JSON.parse(event.data) as DeepgramResultsMessage;
           if (msg.type && msg.type !== "Results") return;
-          const lines = groupDeepgramWordsToLines(msg);
+          const lines = groupDeepgramWordsToLines(msg, this.channels === 2);
           for (const line of lines) {
             this.emit(line.isFinal ? "final" : "partial", line);
           }

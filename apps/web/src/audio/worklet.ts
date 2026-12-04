@@ -1,6 +1,13 @@
 export const TARGET_SAMPLE_RATE = 16_000;
-export const CHUNK_SAMPLES = 1_600; // 100 ms at 16 kHz (3200 bytes)
+export const CHUNK_SAMPLES = 1_600; // 100 ms at 16 kHz (3200 bytes mono, 6400 bytes stereo)
 export const WORKLET_PROCESSOR_NAME = "pcm-16k-processor";
+
+function floatToInt16(sample: number): number {
+  const clamped = Math.max(-1, Math.min(1, sample));
+  return clamped < 0
+    ? Math.round(clamped * 32768)
+    : Math.round(clamped * 32767);
+}
 
 /**
  * Downsamples mono Float32 audio to targetSampleRate and converts to Int16 PCM.
@@ -31,21 +38,61 @@ export function resampleFloat32ToInt16(
       count += 1;
     }
     const sample = count > 0 ? sum / count : (input[start] ?? 0);
-    const clamped = Math.max(-1, Math.min(1, sample));
-    output[i] = clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
+    output[i] = floatToInt16(sample);
   }
 
   return output;
 }
 
+/**
+ * Downsamples 2-channel Float32 audio to targetSampleRate and interleaves Int16 [L0, R0, L1, R1, ...].
+ */
+export function resampleStereoFloat32ToInt16(
+  left: Float32Array,
+  right: Float32Array,
+  inputSampleRate: number,
+  targetSampleRate: number = TARGET_SAMPLE_RATE
+): Int16Array {
+  const minLen = Math.min(left.length, right.length);
+  if (minLen === 0 || inputSampleRate <= 0 || targetSampleRate <= 0) {
+    return new Int16Array(0);
+  }
+
+  const leftPcm = resampleFloat32ToInt16(
+    left.subarray(0, minLen),
+    inputSampleRate,
+    targetSampleRate
+  );
+  const rightPcm = resampleFloat32ToInt16(
+    right.subarray(0, minLen),
+    inputSampleRate,
+    targetSampleRate
+  );
+
+  const frames = Math.min(leftPcm.length, rightPcm.length);
+  const interleaved = new Int16Array(frames * 2);
+  for (let i = 0; i < frames; i += 1) {
+    interleaved[i * 2] = leftPcm[i] ?? 0;
+    interleaved[i * 2 + 1] = rightPcm[i] ?? 0;
+  }
+  return interleaved;
+}
+
 const WORKLET_SOURCE = `
 class Pcm16kProcessor extends AudioWorkletProcessor {
-  constructor() {
+  constructor(options) {
     super();
+    const channels = options?.processorOptions?.channels === 2 ? 2 : 1;
+    this.channels = channels;
     this.targetRate = ${TARGET_SAMPLE_RATE};
-    this.chunkSamples = ${CHUNK_SAMPLES};
-    this.buffer = new Int16Array(this.chunkSamples);
+    this.chunkFrames = ${CHUNK_SAMPLES};
+    this.buffer = new Int16Array(this.chunkFrames * this.channels);
     this.offset = 0;
+  }
+
+  toInt16(sample) {
+    const clamped = Math.max(-1, Math.min(1, sample));
+    return clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
   }
 
   process(inputs) {
@@ -54,28 +101,35 @@ class Pcm16kProcessor extends AudioWorkletProcessor {
       return true;
     }
 
-    const channel = input[0];
+    const ch0 = input[0];
+    const ch1 = this.channels === 2 ? (input[1] || input[0]) : null;
     const ratio = sampleRate / this.targetRate;
-    const outLen = Math.floor(channel.length / ratio);
+    const outLen = Math.floor(ch0.length / ratio);
 
     for (let i = 0; i < outLen; i++) {
       const start = Math.floor(i * ratio);
-      const end = Math.min(channel.length, Math.floor((i + 1) * ratio));
-      let sum = 0;
+      const end = Math.min(ch0.length, Math.floor((i + 1) * ratio));
+      let sum0 = 0;
+      let sum1 = 0;
       let count = 0;
       for (let j = start; j < end; j++) {
-        sum += channel[j];
+        sum0 += ch0[j];
+        if (ch1) sum1 += ch1[j];
         count++;
       }
-      const sample = count > 0 ? sum / count : channel[start];
-      const clamped = Math.max(-1, Math.min(1, sample));
-      this.buffer[this.offset++] =
-        clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
 
-      if (this.offset >= this.chunkSamples) {
+      const s0 = count > 0 ? sum0 / count : ch0[start];
+      this.buffer[this.offset++] = this.toInt16(s0);
+
+      if (ch1) {
+        const s1 = count > 0 ? sum1 / count : ch1[start];
+        this.buffer[this.offset++] = this.toInt16(s1);
+      }
+
+      if (this.offset >= this.buffer.length) {
         const chunk = this.buffer;
         this.port.postMessage(chunk.buffer, [chunk.buffer]);
-        this.buffer = new Int16Array(this.chunkSamples);
+        this.buffer = new Int16Array(this.chunkFrames * this.channels);
         this.offset = 0;
       }
     }
@@ -88,13 +142,14 @@ registerProcessor("${WORKLET_PROCESSOR_NAME}", Pcm16kProcessor);
 `;
 
 /**
- * Attaches the 16 kHz mono Int16 AudioWorklet to a mixed GainNode and streams
- * 100 ms (3200-byte) ArrayBuffer chunks to onChunk.
+ * Attaches the 16 kHz Int16 AudioWorklet (mono or stereo) to a mixed node
+ * and streams 100 ms ArrayBuffer chunks to onChunk.
  */
 export async function attachPcmWorklet(
   audioContext: AudioContext,
   sourceNode: AudioNode,
-  onChunk: (pcm: ArrayBuffer) => void
+  onChunk: (pcm: ArrayBuffer) => void,
+  channels: 1 | 2 = 1
 ): Promise<() => void> {
   const blob = new Blob([WORKLET_SOURCE], { type: "application/javascript" });
   const url = URL.createObjectURL(blob);
@@ -111,7 +166,9 @@ export async function attachPcmWorklet(
     {
       numberOfInputs: 1,
       numberOfOutputs: 1,
-      channelCount: 1,
+      channelCount: channels,
+      channelCountMode: "explicit",
+      processorOptions: { channels },
     }
   );
 
