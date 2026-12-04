@@ -189,6 +189,33 @@ export function groupDeepgramWordsToLines(
   return lines;
 }
 
+/**
+ * Extracts word-level { speaker, start, end } timings (seconds from t0)
+ * from a Deepgram Results message, respecting multichannel speaker offsets.
+ */
+export function extractDeepgramWordTimings(
+  msg: DeepgramResultsMessage,
+  isMultichannel = false
+): Array<{ speaker: number; start: number; end: number }> {
+  const words = msg.channel?.alternatives?.[0]?.words;
+  if (!words || words.length === 0) return [];
+
+  const channelIdx = msg.channel_index?.[0] ?? 0;
+  return words.map((w) => {
+    const rawSpeaker = w.speaker ?? 0;
+    const speaker = isMultichannel
+      ? channelIdx === 0
+        ? 0
+        : 1 + rawSpeaker
+      : rawSpeaker;
+    return {
+      speaker,
+      start: Math.max(0, w.start),
+      end: Math.max(w.start, w.end),
+    };
+  });
+}
+
 async function defaultFetchToken(): Promise<string> {
   const res = await fetch("/api/deepgram-token", { method: "POST" });
   const json: unknown = await res.json();
@@ -253,6 +280,7 @@ export class DeepgramEngine implements TranscriptionEngine {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private bufferedChunks: ArrayBuffer[] = [];
   private lastAudioSentAt = 0;
+  private t0Ms: number | null = null;
   private running = false;
   private reconnecting = false;
   private reconnectAttempt = 0;
@@ -291,6 +319,7 @@ export class DeepgramEngine implements TranscriptionEngine {
     this.reconnecting = false;
     this.reconnectAttempt = 0;
     this.bufferedChunks = [];
+    this.t0Ms = null;
 
     this.emitStatus("connecting");
 
@@ -365,6 +394,10 @@ export class DeepgramEngine implements TranscriptionEngine {
     }
 
     if (this.ws && this.ws.readyState === WS_OPEN) {
+      if (this.t0Ms === null) {
+        this.t0Ms = Date.now();
+        this.emit("t0", this.t0Ms);
+      }
       this.ws.send(pcm);
       this.lastAudioSentAt = Date.now();
     }
@@ -411,9 +444,16 @@ export class DeepgramEngine implements TranscriptionEngine {
         try {
           const msg = JSON.parse(event.data) as DeepgramResultsMessage;
           if (msg.type && msg.type !== "Results") return;
-          const lines = groupDeepgramWordsToLines(msg, this.channels === 2);
+          const isStereo = this.channels === 2;
+          const lines = groupDeepgramWordsToLines(msg, isStereo);
           for (const line of lines) {
             this.emit(line.isFinal ? "final" : "partial", line);
+          }
+          if (msg.is_final) {
+            const wordTimings = extractDeepgramWordTimings(msg, isStereo);
+            if (wordTimings.length > 0) {
+              this.emit("words", wordTimings);
+            }
           }
         } catch {
           // Ignore malformed non-JSON frames.

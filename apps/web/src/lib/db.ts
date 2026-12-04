@@ -1,6 +1,7 @@
 import { nanoid } from "nanoid";
 import type { Line } from "@/engines/types";
 import type { CreateMeetingInput, Highlight, Notes } from "./schema";
+import type { SpeakerEvent } from "./speakerMapper";
 
 export interface MeetingRecord {
   id: string;
@@ -12,6 +13,7 @@ export interface MeetingRecord {
   transcript: Line[];
   speakers: Record<string, string>;
   highlights: Highlight[];
+  speaker_events?: SpeakerEvent[];
   notes: Notes | null;
 }
 
@@ -55,6 +57,7 @@ export async function saveMeeting(
     transcript: input.transcript,
     speakers: input.speakers,
     highlights: input.highlights,
+    speaker_events: input.speakerEvents,
     notes: null,
   };
 

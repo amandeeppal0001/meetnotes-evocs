@@ -2,8 +2,13 @@
   let lastSentName = "";
   let lastSentAt = 0;
   let lastParticipantsAt = 0;
+  let lastSelfSent = "";
   let lastPingAt = 0;
   let timerId = null;
+
+  // Tracks recent DOM/style/class mutations per participant tile (excluding hover tooltips)
+  const tileActivity = new Map();
+  let observerAttached = false;
 
   const IGNORED_TEXT = new Set([
     "mic",
@@ -56,6 +61,13 @@
     return cleaned;
   }
 
+  function isSelfTile(tile) {
+    if (!tile) return false;
+    if (tile.querySelector("[data-self-name]")) return true;
+    const text = tile.textContent || "";
+    return /\(You\)/i.test(text);
+  }
+
   function extractTileName(tile) {
     if (!tile) return "";
 
@@ -98,15 +110,100 @@
     return cleanName(tile.getAttribute("aria-label") || "");
   }
 
-  // --- Microsoft Teams Web ---
-  function detectTeamsCaptionSpeaker() {
-    const authors = document.querySelectorAll(
-      '[data-tid="author-name"], [data-tid="closed-caption-author"]'
-    );
-    const lastAuthor = authors[authors.length - 1];
-    return cleanName(lastAuthor?.textContent || "");
+  function isTileMuted(tile) {
+    if (!tile) return false;
+    if (tile.getAttribute("data-is-muted") === "true") return true;
+    if (tile.querySelector('[data-is-muted="true"]')) return true;
+    if (tile.querySelector('[aria-label*="microphone is off" i], [aria-label*="muted" i]')) {
+      return true;
+    }
+    const icons = tile.querySelectorAll("i, span.google-material-icons, span[class*='material']");
+    for (const icon of icons) {
+      if ((icon.textContent || "").trim().toLowerCase() === "mic_off") {
+        return true;
+      }
+    }
+    return false;
   }
 
+  function hasActiveHighlightRing(tile) {
+    if (!tile) return false;
+    if (
+      tile.getAttribute("data-is-speaking") === "true" ||
+      tile.getAttribute("data-speaking") === "true" ||
+      tile.querySelector('[data-is-speaking="true"], [data-speaking="true"]')
+    ) {
+      return true;
+    }
+    if (tile.querySelector('[aria-label*="speaking" i]')) return true;
+
+    const bars = tile.querySelectorAll("div[style*='scaleY'], div[style*='height']");
+    for (const bar of bars) {
+      const style = bar.getAttribute("style") || "";
+      if (/scaleY\((?!0\b)[0-9.]+\)/.test(style)) {
+        return true;
+      }
+    }
+
+    // Check computed border/boxShadow on tile and immediate wrapper children
+    const targets = [tile, tile.firstElementChild, tile.firstElementChild?.firstElementChild].filter(Boolean);
+    for (const el of targets) {
+      const cs = window.getComputedStyle(el);
+      if (
+        cs.borderWidth &&
+        cs.borderWidth !== "0px" &&
+        cs.borderStyle !== "none" &&
+        cs.borderColor &&
+        !cs.borderColor.includes("0, 0, 0, 0") &&
+        cs.borderColor !== "transparent"
+      ) {
+        return true;
+      }
+      if (cs.outlineWidth && cs.outlineWidth !== "0px" && cs.outlineStyle !== "none") {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  function ensureMeetObserver() {
+    if (observerAttached || typeof MutationObserver === "undefined") return;
+    observerAttached = true;
+
+    const observer = new MutationObserver((mutations) => {
+      const now = Date.now();
+      for (const m of mutations) {
+        const targetEl =
+          m.target instanceof Element ? m.target : m.target.parentElement;
+        if (!targetEl) continue;
+        if (targetEl.closest('[role="tooltip"]') || targetEl.closest("button")) {
+          continue;
+        }
+        const tile =
+          targetEl.closest("[data-participant-id]") ||
+          targetEl.closest("[data-requested-participant-id]");
+        if (!tile) continue;
+
+        const pid =
+          tile.getAttribute("data-participant-id") ||
+          tile.getAttribute("data-requested-participant-id") ||
+          extractTileName(tile);
+        if (pid) {
+          tileActivity.set(pid, now);
+        }
+      }
+    });
+
+    observer.observe(document.body, {
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["class", "style", "data-is-speaking", "data-speaking", "aria-label"],
+      childList: true,
+    });
+  }
+
+  // --- Microsoft Teams Web ---
   function getTeamsParticipants() {
     const tiles = document.querySelectorAll(
       '[data-tid="calling-participant-stream"], [data-tid="video-tile"], [data-tid="participant-item"], [data-cid="roster-participant"]'
@@ -124,9 +221,6 @@
   }
 
   function detectTeamsSpeaker() {
-    const captionName = detectTeamsCaptionSpeaker();
-    if (captionName) return { name: captionName, source: "caption" };
-
     const speakingEl =
       document.querySelector('[data-is-speaking="true"]') ||
       document.querySelector(
@@ -136,28 +230,26 @@
         '[data-tid="calling-participant-stream"][class*="speaking" i], [data-tid="video-tile"][class*="speaking" i]'
       );
 
-    if (!speakingEl) return null;
+    if (speakingEl) {
+      const tile =
+        speakingEl.closest('[data-tid="calling-participant-stream"]') ||
+        speakingEl.closest('[data-tid="video-tile"]') ||
+        speakingEl.closest('[data-tid="participant-item"]') ||
+        speakingEl.closest('[data-cid="roster-participant"]') ||
+        speakingEl;
 
-    const tile =
-      speakingEl.closest('[data-tid="calling-participant-stream"]') ||
-      speakingEl.closest('[data-tid="video-tile"]') ||
-      speakingEl.closest('[data-tid="participant-item"]') ||
-      speakingEl.closest('[data-cid="roster-participant"]') ||
-      speakingEl;
+      const name = extractTileName(tile);
+      if (name) return { name, source: "active_tile" };
+    }
 
-    const name = extractTileName(tile);
-    return name ? { name, source: "active_tile" } : null;
+    const authors = document.querySelectorAll(
+      '[data-tid="author-name"], [data-tid="closed-caption-author"]'
+    );
+    const lastAuthor = cleanName(authors[authors.length - 1]?.textContent || "");
+    return lastAuthor ? { name: lastAuthor, source: "caption" } : null;
   }
 
   // --- Zoom Web ---
-  function detectZoomCaptionSpeaker() {
-    const authors = document.querySelectorAll(
-      ".live-transcription-subtitle__speaker, .closed-caption-speaker, [class*='caption'] [class*='speaker' i]"
-    );
-    const last = authors[authors.length - 1];
-    return cleanName(last?.textContent || "");
-  }
-
   function getZoomParticipants() {
     const tiles = document.querySelectorAll(
       ".video-avatar__avatar, .gallery-video-container__video-frame, .speaker-active-container__video-frame, [class*='video-item']"
@@ -175,7 +267,12 @@
   }
 
   function detectZoomSpeaker() {
-    const captionName = detectZoomCaptionSpeaker();
+    const captionAuthors = document.querySelectorAll(
+      ".live-transcription-subtitle__speaker, .closed-caption-speaker, [class*='caption'] [class*='speaker' i]"
+    );
+    const captionName = cleanName(
+      captionAuthors[captionAuthors.length - 1]?.textContent || ""
+    );
     if (captionName) return { name: captionName, source: "caption" };
 
     const activeTile =
@@ -184,16 +281,18 @@
       document.querySelector('[class*="active-speaker" i]') ||
       document.querySelector(".speaker-active-container__video-frame");
 
-    if (!activeTile) return null;
-    const name = extractTileName(activeTile);
-    return name ? { name, source: "active_tile" } : null;
+    if (activeTile) {
+      const name = extractTileName(activeTile);
+      if (name) return { name, source: "active_tile" };
+    }
+    return null;
   }
 
-  // --- Google Meet ---
+  // --- Google Meet (UI card-first, zero caption dependency) ---
   function getMeetTiles() {
     const primary = document.querySelectorAll("[data-participant-id]");
-    if (primary.length > 0) return primary;
-    return document.querySelectorAll("[data-requested-participant-id]");
+    if (primary.length > 0) return Array.from(primary);
+    return Array.from(document.querySelectorAll("[data-requested-participant-id]"));
   }
 
   function getGoogleMeetParticipants() {
@@ -211,7 +310,9 @@
   }
 
   function detectMeetCaptionSpeaker() {
-    const regions = document.querySelectorAll('div[role="region"][aria-label*="Captions" i], .a4cQT');
+    const regions = document.querySelectorAll(
+      'div[role="region"][aria-label*="Captions" i], .a4cQT'
+    );
     for (const region of regions) {
       const speakers = region.querySelectorAll("img[alt], .zs7s8d, .KcIKyf");
       const last = speakers[speakers.length - 1];
@@ -221,40 +322,55 @@
     return "";
   }
 
-  function isMeetTileSpeaking(tile) {
-    if (
-      tile.getAttribute("data-is-speaking") === "true" ||
-      tile.getAttribute("data-speaking") === "true" ||
-      tile.querySelector('[data-is-speaking="true"], [data-speaking="true"]')
-    ) {
-      return true;
-    }
-
-    if (tile.querySelector('[aria-label*="speaking" i]')) return true;
-
-    const bars = tile.querySelectorAll(
-      "div[style*='scaleY'], div[style*='height']"
-    );
-    for (const bar of bars) {
-      const style = bar.getAttribute("style") || "";
-      if (/scaleY\((?!0\b)[0-9.]+\)/.test(style)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
   function detectGoogleMeetSpeaker() {
     const captionName = detectMeetCaptionSpeaker();
     if (captionName) return { name: captionName, source: "caption" };
 
+    ensureMeetObserver();
     const tiles = getMeetTiles();
+    const now = Date.now();
+
+    // 1. Check explicit highlight ring / speaking bars on any unmuted tile
     for (const tile of tiles) {
-      if (isMeetTileSpeaking(tile)) {
+      if (isTileMuted(tile)) continue;
+      if (hasActiveHighlightRing(tile)) {
         const name = extractTileName(tile);
         if (name) return { name, source: "active_tile" };
       }
     }
+
+    // 2. Check most recently mutated unmuted remote tile (UI card animation/mic change)
+    let bestTile = null;
+    let bestTime = 0;
+    const unmutedRemoteTiles = [];
+
+    for (const tile of tiles) {
+      if (isTileMuted(tile)) continue;
+      if (!isSelfTile(tile)) {
+        unmutedRemoteTiles.push(tile);
+      }
+      const pid =
+        tile.getAttribute("data-participant-id") ||
+        tile.getAttribute("data-requested-participant-id") ||
+        extractTileName(tile);
+      const t = pid ? (tileActivity.get(pid) || 0) : 0;
+      if (now - t <= 1500 && t > bestTime) {
+        bestTime = t;
+        bestTile = tile;
+      }
+    }
+
+    if (bestTile) {
+      const name = extractTileName(bestTile);
+      if (name) return { name, source: "active_tile" };
+    }
+
+    // 3. If exactly 1 remote participant is unmuted, they are the active speaker
+    if (unmutedRemoteTiles.length === 1) {
+      const name = extractTileName(unmutedRemoteTiles[0]);
+      if (name) return { name, source: "active_tile" };
+    }
+
     return null;
   }
 
@@ -295,6 +411,23 @@
         platform,
         ts: now,
       });
+    }
+
+    if (platform === "meet") {
+      for (const tile of getMeetTiles()) {
+        if (isSelfTile(tile)) {
+          const selfName = extractTileName(tile);
+          if (selfName && selfName !== lastSelfSent) {
+            lastSelfSent = selfName;
+            safeSendMessage({
+              type: "MEETNOTES_SELF",
+              name: selfName,
+              ts: now,
+            });
+          }
+          break;
+        }
+      }
     }
 
     if (now - lastParticipantsAt >= 3000) {

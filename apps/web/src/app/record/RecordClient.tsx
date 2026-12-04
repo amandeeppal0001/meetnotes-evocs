@@ -30,10 +30,17 @@ import {
   resolveLineSpeakerFromTimeline,
   type SpeakerTimelineEntry,
 } from "./speaker-bridge";
+import { SpeakerEventLogger } from "@/lib/speakerEvents";
+import {
+  assign as assignSpeakers,
+  buildTranscript,
+  type WordTiming,
+} from "@/lib/speakerMapper";
 
 interface RecordClientProps {
   sttProvider: string;
   maxRecordingMinutes: number;
+  enableSpeakerMapping?: boolean;
 }
 
 function isChromiumDesktop(): boolean {
@@ -47,6 +54,7 @@ function isChromiumDesktop(): boolean {
 export default function RecordClient({
   sttProvider,
   maxRecordingMinutes,
+  enableSpeakerMapping = false,
 }: RecordClientProps) {
   const [micEnabled, setMicEnabled] = useState(true);
   const [tabEnabled, setTabEnabled] = useState(false);
@@ -82,6 +90,9 @@ export default function RecordClient({
   const activeSpeakerIdRef = useRef<number | null>(null);
   const lastBridgeEventRef = useRef<{ name: string; ts: number } | null>(null);
   const timelineRef = useRef<SpeakerTimelineEntry[]>([]);
+  const wordsRef = useRef<WordTiming[]>([]);
+  const speakerLoggerRef = useRef<SpeakerEventLogger>(new SpeakerEventLogger());
+  const acceptedMappingRef = useRef<Record<number, string>>({});
   const isRecordingRef = useRef<boolean>(false);
   const isStereoRef = useRef<boolean>(false);
   const yourNameRef = useRef<string>("");
@@ -146,6 +157,27 @@ export default function RecordClient({
         return;
       }
 
+      if (
+        typeof event.data === "object" &&
+        event.data !== null &&
+        (event.data as Record<string, unknown>).source === "meetnotes-extension" &&
+        (event.data as Record<string, unknown>).type === "MEETNOTES_SELF"
+      ) {
+        const selfName = String(
+          (event.data as Record<string, unknown>).name ?? ""
+        ).trim();
+        if (selfName && !yourNameRef.current.trim()) {
+          setYourName(selfName);
+          yourNameRef.current = selfName;
+          try {
+            window.localStorage.setItem("meetnotes_your_name", selfName);
+          } catch {
+            // Ignore storage errors.
+          }
+        }
+        return;
+      }
+
       const participantsMsg = parseParticipantsBridgeMessage(event.data);
       if (participantsMsg) {
         lastPingSeenAt = Date.now();
@@ -166,6 +198,9 @@ export default function RecordClient({
           relMs,
           parsed.name
         );
+        if (enableSpeakerMapping) {
+          speakerLoggerRef.current.record(parsed.name, parsed.ts);
+        }
       }
 
       if (activeSpeakerIdRef.current !== null) {
@@ -195,7 +230,7 @@ export default function RecordClient({
       clearInterval(staleTimer);
       window.removeEventListener("message", handleBridgeMessage);
     };
-  }, []);
+  }, [enableSpeakerMapping]);
 
   const summarizeShareId = useCallback(async (targetShareId: string) => {
     setIsSummarizing(true);
@@ -245,8 +280,25 @@ export default function RecordClient({
     }
     streamsRef.current = [];
 
-    const finalLines = linesRef.current;
+    let finalLines = linesRef.current;
     if (finalLines.length === 0) return;
+
+    if (
+      enableSpeakerMapping &&
+      wordsRef.current.length > 0 &&
+      speakerLoggerRef.current.getEvents().length > 0
+    ) {
+      try {
+        const fullResult = assignSpeakers(
+          wordsRef.current,
+          speakerLoggerRef.current.getEvents()
+        );
+        finalLines = buildTranscript(finalLines, fullResult.mapping);
+        setLines(finalLines);
+      } catch {
+        // Fallback to existing transcript on mapper error.
+      }
+    }
 
     setIsSummarizing(true);
     setCopiedLink(false);
@@ -260,6 +312,9 @@ export default function RecordClient({
           transcript: finalLines,
           speakers: speakerNamesRef.current,
           highlights: highlightsRef.current,
+          ...(enableSpeakerMapping
+            ? { speakerEvents: speakerLoggerRef.current.getEvents() }
+            : {}),
         }),
       });
       const saveJson = (await saveRes.json()) as {
@@ -278,7 +333,7 @@ export default function RecordClient({
       );
       setIsSummarizing(false);
     }
-  }, [summarizeShareId]);
+  }, [enableSpeakerMapping, summarizeShareId]);
 
   const addHighlight = useCallback(() => {
     if (!isRecording) return;
@@ -353,6 +408,9 @@ export default function RecordClient({
     activeSpeakerIdRef.current = null;
     lastBridgeEventRef.current = null;
     timelineRef.current = [];
+    wordsRef.current = [];
+    acceptedMappingRef.current = {};
+    speakerLoggerRef.current.reset();
     setHighlights([]);
     setLines([]);
     setPartialLine(null);
@@ -381,10 +439,50 @@ export default function RecordClient({
       setStatus("error");
     });
 
+    engine.on("t0", (t0Ms) => {
+      if (typeof t0Ms === "number") {
+        speakerLoggerRef.current.setT0(t0Ms);
+      }
+    });
+
+    engine.on("words", (batch) => {
+      if (!enableSpeakerMapping || !Array.isArray(batch)) return;
+      const incoming = batch as WordTiming[];
+      wordsRef.current = [...wordsRef.current, ...incoming];
+      const events = speakerLoggerRef.current.getEvents();
+      if (events.length === 0) return;
+
+      const latestEnd =
+        wordsRef.current[wordsRef.current.length - 1]?.end ?? 0;
+      const rollingWords = wordsRef.current.filter(
+        (w) => w.end >= latestEnd - 30
+      );
+      try {
+        const result = assignSpeakers(rollingWords, events);
+        if (Object.keys(result.mapping).length > 0) {
+          acceptedMappingRef.current = {
+            ...acceptedMappingRef.current,
+            ...result.mapping,
+          };
+          setLines((prev) =>
+            buildTranscript(prev, acceptedMappingRef.current)
+          );
+        }
+      } catch {
+        // Keep existing fallback on rolling error.
+      }
+    });
+
     const applySpeakerAttribution = (rawLine: Line): Line => {
       if (isStereoRef.current && rawLine.speaker === 0) {
         const localName = yourNameRef.current.trim() || "You";
         return { ...rawLine, speakerName: localName };
+      }
+      if (enableSpeakerMapping) {
+        const accepted = acceptedMappingRef.current[rawLine.speaker];
+        if (accepted) {
+          return { ...rawLine, speakerName: accepted };
+        }
       }
       const timelineName = resolveLineSpeakerFromTimeline(
         rawLine.startMs,

@@ -96,19 +96,48 @@ export function collectSpokenNames(
   return names;
 }
 
+function isSameSpeaker(a: Line, b: Line): boolean {
+  const nameA = a.speakerName?.trim().toLowerCase();
+  const nameB = b.speakerName?.trim().toLowerCase();
+  if (nameA && nameB) {
+    return nameA === nameB;
+  }
+  if (nameA || nameB) {
+    return false;
+  }
+  return a.speaker === b.speaker;
+}
+
 /**
- * Merges an incoming final line into the finalized transcript list,
- * replacing any existing line with the same id.
+ * Merges an incoming final line into the finalized transcript list:
+ * - Updates in place if an entry with the same id already exists.
+ * - Appends to the previous line if the same speaker is still speaking.
+ * - Starts a new line only when a different speaker speaks.
  */
 export function mergeFinalLine(lines: Line[], incoming: Line): Line[] {
   const normalized: Line = { ...incoming, isFinal: true };
   const existingIndex = lines.findIndex((item) => item.id === normalized.id);
-  if (existingIndex === -1) {
-    return [...lines, normalized];
+  if (existingIndex !== -1) {
+    const next = [...lines];
+    next[existingIndex] = normalized;
+    return next;
   }
-  const next = [...lines];
-  next[existingIndex] = normalized;
-  return next;
+
+  const last = lines[lines.length - 1];
+  if (last && isSameSpeaker(last, normalized)) {
+    const mergedText = [last.text.trim(), normalized.text.trim()]
+      .filter(Boolean)
+      .join(" ");
+    const next = [...lines];
+    next[next.length - 1] = {
+      ...last,
+      text: mergedText,
+      endMs: Math.max(last.endMs, normalized.endMs),
+    };
+    return next;
+  }
+
+  return [...lines, normalized];
 }
 
 /**

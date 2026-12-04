@@ -10,11 +10,14 @@ function getMaxRecordingMinutes(): number {
 export default function RecordPage() {
   const sttProvider = process.env.STT_PROVIDER ?? "mock";
   const maxRecordingMinutes = getMaxRecordingMinutes();
+  const enableSpeakerMapping =
+    process.env.ENABLE_SPEAKER_MAPPING === "true";
 
   return (
     <RecordClient
       sttProvider={sttProvider}
       maxRecordingMinutes={maxRecordingMinutes}
+      enableSpeakerMapping={enableSpeakerMapping}
     />
   );
 }

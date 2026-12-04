@@ -57,4 +57,45 @@ describe("transcript-state helpers", () => {
     expect(afterSecond[0]?.isFinal).toBe(true);
     expect(collectSpeakers(afterSecond)).toEqual([0, 1]);
   });
+
+  it("merges consecutive final lines from the same speaker until speaker changes", () => {
+    const a1: Line = {
+      id: "l1",
+      text: "Hello everyone,",
+      speaker: 1,
+      speakerName: "Ansh",
+      startMs: 1_000,
+      endMs: 2_000,
+      isFinal: true,
+    };
+    const a2: Line = {
+      id: "l2",
+      text: "let's review the demo.",
+      speaker: 1,
+      speakerName: "Ansh",
+      startMs: 2_200,
+      endMs: 4_000,
+      isFinal: true,
+    };
+    const b1: Line = {
+      id: "l3",
+      text: "Sounds good!",
+      speaker: 2,
+      speakerName: "Neeraj Jha",
+      startMs: 4_500,
+      endMs: 5_500,
+      isFinal: true,
+    };
+
+    const merged = mergeFinalLine(
+      mergeFinalLine(mergeFinalLine([], a1), a2),
+      b1
+    );
+
+    expect(merged).toHaveLength(2);
+    expect(merged[0]?.text).toBe("Hello everyone, let's review the demo.");
+    expect(merged[0]?.startMs).toBe(1_000);
+    expect(merged[0]?.endMs).toBe(4_000);
+    expect(merged[1]?.speakerName).toBe("Neeraj Jha");
+  });
 });

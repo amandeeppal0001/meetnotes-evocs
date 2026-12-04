@@ -8,7 +8,13 @@ export type Line = {
   isFinal: boolean;
 };
 
-export type EngineEvent = "partial" | "final" | "error" | "status";
+export type EngineEvent =
+  | "partial"
+  | "final"
+  | "error"
+  | "status"
+  | "t0"
+  | "words";
 
 export type EngineStatus =
   | "idle"

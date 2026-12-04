@@ -27,6 +27,13 @@ export const NotesSchema = z.object({
   action_items: z.array(ActionItemSchema),
 });
 
+export const SpeakerEventSchema = z.object({
+  participantId: z.string().min(1).max(120),
+  name: z.string().min(1).max(120),
+  tStart: z.number().min(0),
+  tEnd: z.number().min(0),
+});
+
 export const CreateMeetingInputSchema = z.object({
   title: z.string().max(200).optional(),
   durationMs: z.number().int().min(0).optional(),
@@ -34,6 +41,7 @@ export const CreateMeetingInputSchema = z.object({
   transcript: z.array(LineSchema).min(1),
   speakers: z.record(z.string(), z.string()).default({}),
   highlights: z.array(HighlightSchema).default([]),
+  speakerEvents: z.array(SpeakerEventSchema).optional(),
 });
 
 export const SummarizeInputSchema = z.object({

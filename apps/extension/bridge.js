@@ -3,6 +3,7 @@ chrome.runtime.onMessage.addListener((message) => {
     !message ||
     (message.type !== "MEETNOTES_SPEAKER" &&
       message.type !== "MEETNOTES_PARTICIPANTS" &&
+      message.type !== "MEETNOTES_SELF" &&
       message.type !== "MEETNOTES_PING")
   ) {
     return;
